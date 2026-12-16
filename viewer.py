@@ -1,0 +1,233 @@
+# -*- coding: utf-8 -*-
+"""
+RaSo-viewer — просмотрщик LSF v1: "снимок водопада" (waterfall/spectrogram).
+
+Ось X — частота (МГц, порядок fftshift уже в данных: слева -fs/2, справа +fs/2),
+ось Y — время от начала сессии (сек), интенсивность (дБ) — цвет по палитре.
+
+Нормализация: нижняя граница = минимум данных ("срезать низ по минимуму"),
+верхняя = максимальный пик; значения мапятся в [0, 1] и прогоняются через палитру.
+
+Зависимости: numpy, Pillow, tkinter (входная точка CLI).
+matplotlib не используется (в текущем окружении несовместим с numpy 2.x).
+
+Использование:
+    python viewer.py session.lsf                 # окно просмотра
+    python viewer.py session.lsf --save out.png  # сохранить PNG и выйти
+    python viewer.py session.lsf --palette inferno --vmin -100
+"""
+
+import argparse
+import sys
+
+import numpy as np
+from PIL import Image
+
+from lsf import open_lsf, LsfError
+
+# ---------------------------------------------------------------------------
+# Палитры: опорные точки (0..1 -> RGB), линейная интерполяция между ними.
+# ---------------------------------------------------------------------------
+
+PALETTES = {
+    "viridis": [
+        (0.00, (68, 1, 84)), (0.25, (59, 82, 139)), (0.50, (33, 145, 140)),
+        (0.75, (94, 201, 98)), (1.00, (253, 231, 37)),
+    ],
+    "inferno": [
+        (0.00, (0, 0, 4)), (0.25, (87, 16, 110)), (0.50, (188, 55, 84)),
+        (0.75, (249, 142, 9)), (1.00, (252, 255, 164)),
+    ],
+    "hot": [
+        (0.00, (0, 0, 0)), (0.35, (255, 0, 0)),
+        (0.70, (255, 255, 0)), (1.00, (255, 255, 255)),
+    ],
+    "gray": [
+        (0.00, (0, 0, 0)), (1.00, (255, 255, 255)),
+    ],
+}
+
+
+def apply_palette(norm, palette="viridis"):
+    """[0..1] float (H, W) -> uint8 RGB (H, W, 3)."""
+    stops = PALETTES.get(palette)
+    if stops is None:
+        raise ValueError("неизвестная палитра: {} (доступны: {})".format(
+            palette, ", ".join(PALETTES)))
+    x = np.array([s[0] for s in stops])
+    rgb = np.array([s[1] for s in stops], dtype=np.float64)
+    out = np.empty(norm.shape + (3,), dtype=np.uint8)
+    for c in range(3):
+        out[..., c] = np.interp(norm, x, rgb[:, c]).astype(np.uint8)
+    return out
+
+
+def to_display_matrix(data, max_rows=1080, max_cols=1920):
+    """Прореживание (rows, N) дБ до размера экрана. Блочный max сохраняет пики:
+    матрица режется на блоки r_step×c_step и каждый блок сворачивается максимумом,
+    поэтому итог гарантированно <= max_rows x max_cols, а одиночные пики не теряются."""
+    rows, cols = data.shape
+    r_step = max(1, int(np.ceil(rows / float(max_rows))))
+    c_step = max(1, int(np.ceil(cols / float(max_cols))))
+    if r_step == 1 and c_step == 1:
+        return np.asarray(data, dtype=np.float64)
+    # отбрасываем неполный хвост, чтобы блоки были одинакового размера
+    tr = rows - (rows % r_step)
+    tc = cols - (cols % c_step)
+    blocks = np.asarray(data[:tr, :tc], dtype=np.float64)
+    blocks = blocks.reshape(tr // r_step, r_step, tc // c_step, c_step)
+    return blocks.max(axis=(1, 3))
+
+
+def normalize_db(mat, vmin=None):
+    """Срез низа по минимуму, верх — по максимальному пику; -> [0..1], (vmin, vmax)."""
+    lo = float(mat.min()) if vmin is None else float(vmin)
+    hi = float(mat.max())
+    if hi <= lo:
+        return np.zeros_like(mat), lo, hi
+    return (mat - lo) / (hi - lo), lo, hi
+
+
+def render_waterfall(mat_rgb):
+    """RGB (H, W, 3) -> PIL.Image."""
+    return Image.fromarray(mat_rgb, mode="RGB")
+
+
+def fmt_freq_mhz(hz):
+    return "{:.4f}".format(hz / 1e6)
+
+
+def draw_axes(img, lsf, vmin, vmax, palette="viridis",
+              left=60, bottom=40, top=14, right=70):
+    """Собрать итоговое изображение: водопад + подписи осей + цветовая шкала (dB)."""
+    from PIL import ImageDraw, ImageFont
+
+    w, h = img.size
+    total_w = left + w + right
+    total_h = top + h + bottom
+    canvas = Image.new("RGB", (total_w, total_h), (16, 16, 16))
+    canvas.paste(img, (left, top))
+    d = ImageDraw.Draw(canvas)
+    try:
+        font = ImageFont.truetype("arial.ttf", 12)
+    except OSError:
+        font = ImageFont.load_default()
+    white, gray = (220, 220, 220), (150, 150, 150)
+
+    n = lsf.header.fft_size
+    fs = lsf.header.sample_rate_hz
+    cf = lsf.header.center_freq_hz
+
+    # --- Ось X: частота, МГц ---
+    f_left = cf - fs / 2.0
+    dfreq_mhz = fs / 1e6
+    for k in range(6):
+        frac = k / 5.0
+        x = left + int(frac * w)
+        d.line([(x, top + h), (x, top + h + 4)], fill=gray)
+        f_mhz = f_left + frac * dfreq_mhz
+        d.text((x - 28, top + h + 6), fmt_freq_mhz(f_mhz), fill=white, font=font)
+    d.text((left + w // 2 - 40, total_h - 16), "Частота, МГц", fill=white, font=font)
+
+    # --- Ось Y: время от начала сессии, сек ---
+    acc_s = lsf.header.accumulation_ms / 1000.0
+    dur_s = lsf.rows_total * acc_s
+    for k in range(6):
+        frac = k / 5.0
+        y = top + int(frac * h)
+        d.line([(left - 4, y), (left, y)], fill=gray)
+        d.text((4, y - 6), "{:.0f}".format(frac * dur_s), fill=white, font=font)
+    d.text((4, top), "время, с", fill=white, font=font)
+
+    # --- Подпись параметров ---
+    d.text((left + 2, top - 12),
+           "{} строк x {} бинов   dt={:.3f} c   df={:.1f} Гц".format(
+               lsf.rows_total, n, acc_s, fs / n),
+           fill=gray, font=font)
+
+    # --- Цветовая шкала (dB) справа ---
+    bar_w, bar_h = 18, h
+    bar_x = left + w + 16
+    grad = np.linspace(1.0, 0.0, bar_h).reshape(-1, 1)
+    grad = np.repeat(grad, bar_w, axis=1)
+    bar_img = Image.fromarray(apply_palette(grad, palette), mode="RGB")
+    canvas.paste(bar_img, (bar_x, top))
+    for k in range(6):
+        frac = k / 5.0
+        y = top + int(frac * (bar_h - 1))
+        db = vmax - frac * (vmax - vmin)
+        d.line([(bar_x + bar_w, y), (bar_x + bar_w + 3, y)], fill=gray)
+        d.text((bar_x + bar_w + 6, y - 6), "{:.0f}".format(db), fill=white, font=font)
+    d.text((bar_x, top + bar_h + 6), "дБ", fill=white, font=font)
+    return canvas
+
+
+def show_window(canvas_img, title):
+    """Показать изображение в окне tkinter (с масштабом до ~1000 px по высоте)."""
+    import tkinter as tk
+    from PIL import ImageTk
+
+    root = tk.Tk()
+    root.title(title)
+    root.configure(bg="#101010")
+
+    img = canvas_img
+    max_h = 1000
+    if img.size[1] > max_h:
+        ratio = max_h / img.size[1]
+        img = img.resize((max(1, int(img.size[0] * ratio)), max_h), Image.NEAREST)
+
+    photo = ImageTk.PhotoImage(img)
+    label = tk.Label(root, image=photo, bg="#101010")
+    label.image = photo  # удержать ссылку, иначе соберётся сборщиком мусора
+    label.pack()
+    root.lift()
+    root.mainloop()
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        description="RaSo-viewer: снимок водопада из LSF v1")
+    ap.add_argument("lsf_file", help="файл .lsf")
+    ap.add_argument("--save", metavar="PNG", help="сохранить PNG и выйти (без окна)")
+    ap.add_argument("--palette", default="viridis",
+                    choices=sorted(PALETTES), help="палитра (по умолчанию viridis)")
+    ap.add_argument("--vmin", type=float, default=None,
+                    help="нижний уровень дБ (по умолчанию — минимум данных)")
+    ap.add_argument("--no-window", action="store_true",
+                    help="не открывать окно (только печать сводки)")
+    args = ap.parse_args(argv)
+
+    try:
+        lsf = open_lsf(args.lsf_file)
+    except LsfError as e:
+        print("Ошибка: {}".format(e), file=sys.stderr)
+        return 2
+    if lsf.rows_total == 0:
+        print("Ошибка: в файле нет ни одной строки спектра", file=sys.stderr)
+        return 2
+
+    print(lsf.summary())
+    for w in lsf.warnings:
+        print("  ВНИМАНИЕ: {}".format(w), file=sys.stderr)
+
+    # Прореживание до разумного размера, нормализация, палитра
+    mat = to_display_matrix(lsf.data)
+    norm, vmin, vmax = normalize_db(mat, args.vmin)
+    rgb = apply_palette(norm, args.palette)
+    img = render_waterfall(rgb)
+
+    if args.save:
+        out = draw_axes(img, lsf, vmin, vmax, palette=args.palette)
+        out.save(args.save)
+        print("Сохранено: {} ({}x{})".format(args.save, out.size[0], out.size[1]))
+        return 0
+
+    if not args.no_window:
+        canvas = draw_axes(img, lsf, vmin, vmax, palette=args.palette)
+        show_window(canvas, "RaSo-viewer — {}".format(args.lsf_file))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
