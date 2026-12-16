@@ -18,6 +18,7 @@ matplotlib не используется (в текущем окружении �
 """
 
 import argparse
+import math
 import sys
 
 import numpy as np
@@ -93,8 +94,36 @@ def render_waterfall(mat_rgb):
     return Image.fromarray(mat_rgb, mode="RGB")
 
 
-def fmt_freq_mhz(hz):
-    return "{:.4f}".format(hz / 1e6)
+def _nice_mhz_step(span_mhz, width_px, min_px=100):
+    """Выбрать "круглый" шаг делений (МГц: 1/2/5 x 10^k) так, чтобы число
+    делений не превышало width_px / min_px. Плотность адаптивна к ширине
+    изображения: при --x-step 1 (широкая картинка) делений много, при
+    сильном сжатии по X — меньше."""
+    max_ticks = max(2, width_px // min_px)
+    raw = span_mhz / max_ticks
+    if raw <= 0:
+        return 1.0
+    exp = math.floor(math.log10(raw))
+    base = 10.0 ** exp
+    for m in (1.0, 2.0, 5.0, 10.0):
+        if raw <= m * base:
+            return m * base
+    return 10.0 * base
+
+
+def freq_ticks(f_left_mhz, f_right_mhz, width_px, min_px=100):
+    """Деления оси X: абсолютные частоты (МГц, точность подписи) в диапазоне
+    [f_left_mhz, f_right_mhz] с "круглым" шагом, привязанным к сетке МГц.
+    Соответствие частоты и положения — раздел 6.2 спецификации LSF:
+    f(i) = center_freq_hz + (i - N/2) * fs/N (порядок fftshift)."""
+    span = f_right_mhz - f_left_mhz
+    if span <= 0:
+        return []
+    step = _nice_mhz_step(span, width_px, min_px)
+    decimals = max(0, -int(math.floor(math.log10(step))))
+    k0 = math.ceil(f_left_mhz / step)
+    k1 = math.floor(f_right_mhz / step)
+    return [(k * step, decimals) for k in range(k0, k1 + 1)]
 
 
 def draw_axes(img, lsf, vmin, vmax, palette="viridis",
@@ -118,15 +147,22 @@ def draw_axes(img, lsf, vmin, vmax, palette="viridis",
     fs = lsf.header.sample_rate_hz
     cf = lsf.header.center_freq_hz
 
-    # --- Ось X: частота, МГц ---
-    f_left = cf - fs / 2.0
-    dfreq_mhz = fs / 1e6
-    for k in range(6):
-        frac = k / 5.0
-        x = left + int(frac * w)
-        d.line([(x, top + h), (x, top + h + 4)], fill=gray)
-        f_mhz = f_left + frac * dfreq_mhz
-        d.text((x - 28, top + h + 6), fmt_freq_mhz(f_mhz), fill=white, font=font)
+    # --- Ось X: абсолютная частота, МГц (плотность делений адаптивна к ширине) ---
+    # Позиции бинов — раздел 6.2 LSF_SPEC: f(i) = cf + (i - N/2) * fs/N;
+    # здесь то же соответствие в непрерывном виде: слева -fs/2, справа +fs/2.
+    f_left_mhz = (cf - fs / 2.0) / 1e6
+    f_right_mhz = (cf + fs / 2.0) / 1e6
+    span_mhz = f_right_mhz - f_left_mhz
+    if span_mhz > 0:
+        for mhz, decimals in freq_ticks(f_left_mhz, f_right_mhz, w):
+            x = left + int(round((mhz - f_left_mhz) / span_mhz * w))
+            label = "{:.{d}f}".format(mhz, d=decimals)
+            d.line([(x, top + h), (x, top + h + 4)], fill=gray)
+            try:
+                tw = d.textlength(label, font=font)
+            except AttributeError:      # Pillow < 9.2
+                tw = len(label) * 7
+            d.text((x - tw / 2, top + h + 6), label, fill=white, font=font)
     d.text((left + w // 2 - 40, total_h - 16), "Частота, МГц", fill=white, font=font)
 
     # --- Ось Y: время от начала сессии, сек ---
