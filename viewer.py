@@ -58,25 +58,25 @@ def apply_palette(norm, palette="viridis"):
     rgb = np.array([s[1] for s in stops], dtype=np.float64)
     out = np.empty(norm.shape + (3,), dtype=np.uint8)
     for c in range(3):
-        out[..., c] = np.interp(norm, x, rgb[:, c]).astype(np.uint8)
+        # округление, а не усечение: иначе погрешность float (1 ULP) сдвигает
+        # цвет на уровень вниз (например, 54.999... -> 54 вместо 55)
+        out[..., c] = np.round(np.interp(norm, x, rgb[:, c])).astype(np.uint8)
     return out
 
 
-def to_display_matrix(data, max_rows=1080, max_cols=1920):
-    """Прореживание (rows, N) дБ до размера экрана. Блочный max сохраняет пики:
-    матрица режется на блоки r_step×c_step и каждый блок сворачивается максимумом,
-    поэтому итог гарантированно <= max_rows x max_cols, а одиночные пики не теряются."""
-    rows, cols = data.shape
-    r_step = max(1, int(np.ceil(rows / float(max_rows))))
-    c_step = max(1, int(np.ceil(cols / float(max_cols))))
-    if r_step == 1 and c_step == 1:
-        return np.asarray(data, dtype=np.float64)
-    # отбрасываем неполный хвост, чтобы блоки были одинакового размера
-    tr = rows - (rows % r_step)
-    tc = cols - (cols % c_step)
-    blocks = np.asarray(data[:tr, :tc], dtype=np.float64)
-    blocks = blocks.reshape(tr // r_step, r_step, tc // c_step, c_step)
-    return blocks.max(axis=(1, 3))
+def to_display_matrix(data, x_step=1):
+    """(rows, N) дБ -> float64. x_step — степень сжатия по X (сколько бинов
+    сворачивается в один пиксель блочным максимумом; пики сохраняются).
+    По умолчанию 1 — без сжатия: ширина равна fft_size."""
+    mat = np.asarray(data, dtype=np.float64)
+    if x_step <= 1:
+        return mat
+    rows, cols = mat.shape
+    tc = cols - (cols % x_step)   # отбрасываем неполный хвост, блоки равные
+    if tc == 0:
+        return mat
+    blocks = mat[:, :tc].reshape(rows, tc // x_step, x_step)
+    return blocks.max(axis=2)
 
 
 def normalize_db(mat, vmin=None):
@@ -163,7 +163,8 @@ def draw_axes(img, lsf, vmin, vmax, palette="viridis",
 
 
 def show_window(canvas_img, title):
-    """Показать изображение в окне tkinter (с масштабом до ~1000 px по высоте)."""
+    """Показать изображение в окне tkinter (уменьшая с сохранением пропорций
+    до ~1920x1000; на --save это не влияет — PNG сохраняется полного разрешения)."""
     import tkinter as tk
     from PIL import ImageTk
 
@@ -172,10 +173,11 @@ def show_window(canvas_img, title):
     root.configure(bg="#101010")
 
     img = canvas_img
-    max_h = 1000
-    if img.size[1] > max_h:
-        ratio = max_h / img.size[1]
-        img = img.resize((max(1, int(img.size[0] * ratio)), max_h), Image.NEAREST)
+    max_w, max_h = 1920, 1000
+    scale = min(1.0, max_w / img.size[0], max_h / img.size[1])
+    if scale < 1.0:
+        img = img.resize((max(1, int(img.size[0] * scale)),
+                          max(1, int(img.size[1] * scale))), Image.NEAREST)
 
     photo = ImageTk.PhotoImage(img)
     label = tk.Label(root, image=photo, bg="#101010")
@@ -192,6 +194,9 @@ def main(argv=None):
     ap.add_argument("--save", metavar="PNG", help="сохранить PNG и выйти (без окна)")
     ap.add_argument("--palette", default="viridis",
                     choices=sorted(PALETTES), help="палитра (по умолчанию viridis)")
+    ap.add_argument("--x-step", type=int, default=1, metavar="K",
+                    help="сжатие по X: K бинов в один пиксель (блочный max, "
+                         "пики сохраняются); по умолчанию 1 — без сжатия")
     ap.add_argument("--vmin", type=float, default=None,
                     help="нижний уровень дБ (по умолчанию — минимум данных)")
     ap.add_argument("--no-window", action="store_true",
@@ -211,8 +216,12 @@ def main(argv=None):
     for w in lsf.warnings:
         print("  ВНИМАНИЕ: {}".format(w), file=sys.stderr)
 
-    # Прореживание до разумного размера, нормализация, палитра
-    mat = to_display_matrix(lsf.data)
+    # Полное разрешение (fft_size x rows) или сжатие по X, нормализация, палитра
+    if args.x_step < 1:
+        print("Ошибка: --x-step должен быть >= 1 (получено {})".format(args.x_step),
+              file=sys.stderr)
+        return 2
+    mat = to_display_matrix(lsf.data, args.x_step)
     norm, vmin, vmax = normalize_db(mat, args.vmin)
     rgb = apply_palette(norm, args.palette)
     img = render_waterfall(rgb)
