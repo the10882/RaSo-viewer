@@ -13,7 +13,7 @@ import struct
 
 import numpy as np
 
-from lsf import HEADER_SIZE, _HEADER_STRUCT
+from raso_viewer.lsf import HEADER_SIZE, _HEADER_STRUCT
 
 CF = 100_000_000        # 100 МГц
 FS = 2_048_000          # 2.048 МГц

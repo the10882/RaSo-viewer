@@ -2,11 +2,31 @@
 __pycache__/
 *.pyc
 
+# Сборка PyInstaller
+build/
+dist/
+*.spec
+
+# Виртуальные окружения
+.venv/
+venv/
+
 # Изображения (результаты --save / скриншоты)
 *.png
 
 # Сессии LSF (бинарные данные, не для репозитория)
 *.lsf
 
-# Палитры MagicBlue (вне репозитория)
-MagicBlue.Cf/
+# Sidecar-метаданные сессий (создаются программой записи, не для репозитория)
+*.json
+
+# Палитры *.Cf (внешние, вне репозитория) и исходники Mathcad
+*.Cf/
+*.xmcd
+
+# ОС / IDE
+Thumbs.db
+Desktop.ini
+.DS_Store
+.vscode/
+.idea/
