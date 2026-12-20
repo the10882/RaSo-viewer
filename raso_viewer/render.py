@@ -36,9 +36,13 @@ def to_display_window(data, x0, x1, x_step=1):
     малой памятью даже для больших файлов. Возвращает float32."""
     mat = np.asarray(data)
     n = mat.shape[1]
-    x0 = max(0, min(int(x0), n))
-    x1 = max(x0 + 1, min(int(x1), n))
     rows = mat.shape[0]
+    # обе границы клампятся в [0, n] согласованно — иначе при x0 == n
+    # хвостовый срез mat[:, body_end:x1] оказывается пустым и .max() падает
+    x0 = max(0, min(int(x0), n))
+    x1 = max(0, min(int(x1), n))
+    if x1 <= x0:
+        return np.zeros((rows, 0), dtype=np.float32)
     if x_step <= 1:
         return np.array(mat[:, x0:x1])       # копия в свою память
     start = (x0 // x_step) * x_step          # выравнивание по сетке блоков
@@ -59,12 +63,21 @@ def to_display_window(data, x0, x1, x_step=1):
 
 
 def normalize_db(mat, vmin=None):
-    """Срез низа по минимуму, верх — по максимальному пику; -> [0..1], (vmin, vmax)."""
-    lo = float(mat.min()) if vmin is None else float(vmin)
-    hi = float(mat.max())
-    if hi <= lo:
+    """Срез низа по минимуму, верх — по максимальному пику; -> [0..1], (vmin, vmax).
+
+    NaN/Inf (повреждённый файл) в lo/hi не попадают: диапазон — по конечным
+    значениям, а NaN/±Inf в норме заменяются на 0 — низ шкалы (иначе NaN
+    протекает в индекс палитры и роняет рендер). Копия mat здесь мала:
+    normalize_db вызывается для видимого окна, не для всего файла."""
+    fin = mat[np.isfinite(mat)]
+    if fin.size == 0:                     # данные целиком из NaN/Inf
+        return np.zeros_like(mat), 0.0, 0.0
+    lo = float(fin.min()) if vmin is None else float(vmin)
+    hi = float(fin.max())
+    if not hi > lo:
         return np.zeros_like(mat), lo, hi
-    return (mat - lo) / (hi - lo), lo, hi
+    norm = (mat - lo) / (hi - lo)
+    return np.nan_to_num(norm, nan=0.0), lo, hi
 
 
 def _nice_mhz_step(span_mhz, width_px, min_px=100):

@@ -100,7 +100,10 @@ class WaterfallView(QWidget):
         курсором при зуме/панораме, остаётся под курсором и после
         перерисовки — вид не «прыгает» в центр."""
         self._rgb_ref = rgb          # QImage разделяет память — держим ссылку
-        self._image = rgb_to_qimage(rgb).copy()
+        # без copy(): QImage прямо на буфере rgb (ссылка выше гарантирует
+        # его живучесть до следующей замены снимка); copy() на полном
+        # снимке — лишние сотни МБ и время на каждый рендер
+        self._image = rgb_to_qimage(rgb)
         self._bar_cache = None
         self.info = info
         self._place_image()

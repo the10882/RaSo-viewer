@@ -16,8 +16,8 @@ import sys
 
 from . import __version__
 from .lsf import LsfError, open_lsf
-from .palettes import PALETTES, apply_palette, rgb_to_qimage
-from .render import normalize_db, to_display_matrix
+from .palettes import PALETTES, apply_palette_chunked, rgb_to_qimage
+from .render import to_display_matrix
 
 
 def build_parser():
@@ -57,9 +57,13 @@ def save_offscreen(lsf_path, out_path, palette, x_step, vmin):
     for w in lsf.warnings:
         print("  ВНИМАНИЕ: {}".format(w), file=sys.stderr)
 
-    mat = to_display_matrix(lsf.data, x_step)
-    norm, _vmin, _vmax = normalize_db(mat, vmin)
-    rgb = apply_palette(norm, palette)
+    # построчно (нормализация + палитра по блокам): memmap не копируется
+    # целиком в ОЗУ, float64-временные массивы не создаются
+    if x_step > 1:
+        mat = to_display_matrix(lsf.data, x_step)
+        rgb = apply_palette_chunked(mat, vmin, palette)
+    else:
+        rgb = apply_palette_chunked(lsf.data, vmin, palette)
     # rgb должен жить до записи QImage — держим ссылку локально
     img = rgb_to_qimage(rgb)
     if not img.save(out_path, "PNG"):

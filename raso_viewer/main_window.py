@@ -21,8 +21,9 @@ from PyQt5.QtWidgets import (QAction, QCheckBox, QComboBox, QDoubleSpinBox,
 
 from . import __version__
 from .lsf import LsfError, open_lsf
-from .palettes import PALETTES, apply_palette, rgb_to_qimage
-from .render import normalize_db, to_display_matrix, to_display_window
+from .palettes import (PALETTES, apply_palette, apply_palette_chunked,
+                       rgb_to_qimage)
+from .render import normalize_db, to_display_window
 from .widgets import RENDER_MARGIN, WaterfallView
 
 LSF_FILTER = "LSF сессии (*.lsf);;Все файлы (*)"
@@ -285,9 +286,10 @@ class MainWindow(QMainWindow):
         vmin_arg = self.spin_vmin.value() if self.chk_vmin.isChecked() \
             else None
         try:
-            mat = to_display_matrix(self.lsf.data, 1)
-            norm, _vmin, _vmax = normalize_db(mat, vmin_arg)
-            rgb = apply_palette(norm, palette)
+            # построчно (нормализация + палитра по блокам строк): без полной
+            # float-копии файла и float64-временных массивов — пик ОЗУ около
+            # итогового RGB вместо ~3 ГБ на полном снимке
+            rgb = apply_palette_chunked(self.lsf.data, vmin_arg, palette)
         except (ValueError, MemoryError) as e:
             QMessageBox.critical(self, "RaSo-viewer",
                                  "Ошибка рендера:\n{}".format(e))

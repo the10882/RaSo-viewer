@@ -148,6 +148,7 @@ Ctrl+Shift+S — сохранить поле зрения (текущий вид
 ```bash
 python make_test_lsf.py                      # создаст test_session.lsf (60 строк, шум + пик)
 python viewer.py test_session.lsf --save test.png
+python tests/test_regressions.py             # регрессионные тесты (numpy + stdlib, без GUI)
 ```
 
 ## Лицензия

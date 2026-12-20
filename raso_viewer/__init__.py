@@ -13,4 +13,4 @@ RaSo-viewer — просмотрщик спектральных сессий в 
   app.py          — CLI-вход: argparse + QApplication.
 """
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"

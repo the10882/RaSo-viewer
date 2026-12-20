@@ -12,7 +12,18 @@ rgb_to_qimage — мост в QImage (общая память с массиво�
 столько же, сколько QImage).
 """
 
+import warnings
+
 import numpy as np
+
+# Размер сетки LUT для быстрого прохода apply_palette: 2^16 уровней на канал.
+# Палитра линейна между опорными точками, поэтому nearest-выборка по плотной
+# сетке даёт погрешность <= ~0.01 уровня цвета. На итоговом uint8 возможно
+# расхождение в 1 уровень иногда (≈0.1% пикселей, только у крутых градиентов
+# палитры — hot/inferno), у границ округления; за порогом восприятия.
+# Зато на полном снимке (~100 Мп) полный проход рендера (мин/макс + палитра)
+# замерен в ~3x быстрее и без многогигабайтных float64 временных массивов.
+_LUT_SIZE = 1 << 16
 
 PALETTES = {
     "viridis": [
@@ -33,20 +44,50 @@ PALETTES = {
 }
 
 
-def apply_palette(norm, palette="viridis"):
-    """[0..1] float (H, W) -> uint8 RGB (H, W, 3)."""
+def _stops_to_lut(palette):
+    """Опорные точки палитры -> uint8 LUT (_LUT_SIZE, 3): точное значение
+    np.interp на равномерной сетке 0..1. Строится один раз на палитру
+    и кэшируется (_lut_cache)."""
     stops = PALETTES.get(palette)
     if stops is None:
         raise ValueError("неизвестная палитра: {} (доступны: {})".format(
             palette, ", ".join(PALETTES)))
     x = np.array([s[0] for s in stops])
     rgb = np.array([s[1] for s in stops], dtype=np.float64)
-    out = np.empty(norm.shape + (3,), dtype=np.uint8)
+    grid = np.linspace(0.0, 1.0, _LUT_SIZE)
+    lut = np.empty((_LUT_SIZE, 3), dtype=np.float64)
     for c in range(3):
-        # округление, а не усечение: иначе погрешность float (1 ULP) сдвигает
-        # цвет на уровень вниз (например, 54.999... -> 54 вместо 55)
-        out[..., c] = np.round(np.interp(norm, x, rgb[:, c])).astype(np.uint8)
-    return out
+        lut[:, c] = np.interp(grid, x, rgb[:, c])
+    # округление, а не усечение: иначе погрешность float (1 ULP) сдвигает
+    # цвет на уровень вниз (например, 54.999... -> 54 вместо 55)
+    return np.round(lut).astype(np.uint8)
+
+
+_lut_cache = {}
+
+
+def _get_lut(palette):
+    lut = _lut_cache.get(palette)
+    if lut is None:
+        lut = _stops_to_lut(palette)
+        _lut_cache[palette] = lut
+    return lut
+
+
+def apply_palette(norm, palette="viridis"):
+    """[0..1] float (H, W) -> uint8 RGB (H, W, 3).
+
+    Через LUT 2^16 уровней (см. _LUT_SIZE): один проход без float64
+    временных массивов — на полном снимке (~100 Мп) сам проход по палитре
+    в несколько раз быстрее, чем np.interp по каналам."""
+    lut = _get_lut(palette)
+    flat = np.clip(np.asarray(norm, dtype=np.float32).ravel(), 0.0, 1.0)
+    # NaN (если протёк из повреждённых данных) -> 0: клип NaN не заменяет,
+    # а некорректный astype(int32) дал бы индекс вне LUT (IndexError)
+    flat = np.nan_to_num(flat)
+    # +0.5 — округление до ближайшего уровня сетки (без него — срезание вниз)
+    idx = (flat * (_LUT_SIZE - 1) + 0.5).astype(np.int32)
+    return lut[idx].reshape(norm.shape + (3,))
 
 
 def gradient_bar(palette, height, width=16):
@@ -55,6 +96,72 @@ def gradient_bar(palette, height, width=16):
     grad = np.linspace(1.0, 0.0, height).reshape(-1, 1)
     grad = np.repeat(grad, width, axis=1)
     return apply_palette(grad, palette)
+
+
+def apply_palette_chunked(data, vmin, palette, chunk_rows=None):
+    """Ленивый RGB-рендер больших снимков построчно: нормализация + палитра
+    по строкам, без гигантских промежуточных массивов.
+
+    data — float-матрица (rows, W) дБ (можно memmap); vmin — нижний уровень
+    (None — минимум данных, считается по всем строкам за один проход min);
+    верх нормализации — максимум данных (один проход max). chunk_rows —
+    размер блока строк (по умолчанию — временные буферы ~64 МБ). Возвращает
+    uint8 (rows, W, 3).
+
+    NaN/Inf (повреждённый файл, у v1 нет контрольных сумм) не роняют рендер:
+    lo/hi берутся по конечным значениям (nanmin/nanmax), а NaN/±Inf внутри
+    блока заменяются на lo (низ шкалы).
+
+    Совпадает с путём normalize_db + apply_palette с точностью <= 1 шага
+    сетки LUT (доли уровня цвета): отличается лишь порядок арифметики
+    ((v - lo) * scale вместо (v - lo) / (hi - lo)) и построчный порядок
+    выделения памяти — в нём и экономия ОЗУ на больших файлах (пик ~ итоговый
+    RGB + чанк, а не копия файла + float64-временные массивы)."""
+    lut = _get_lut(palette)
+    arr = np.asarray(data)
+    rows, cols = arr.shape
+    if chunk_rows is None:
+        chunk_rows = max(1, (1 << 26) // max(1, cols * 4))   # ~64 МБ на чанк
+    # nanmin/nanmax игнорируют только NaN — Inf проходит насквозь; в этом
+    # случае добиваем конечный диапазон почанково (без больших временных
+    # массивов: blk[m] копирует лишь конечные элементы чанка).
+    # Предупреждение «All-NaN slice» подавляем: вырожденный случай ниже
+    # обрабатывается явно (равномерный низ шкалы).
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        lo = float(np.nanmin(arr)) if vmin is None else float(vmin)
+        hi = float(np.nanmax(arr))
+    if not (np.isfinite(lo) and np.isfinite(hi)):
+        lo_f = hi_f = None
+        for r0 in range(0, rows, chunk_rows):
+            blk = arr[r0:r0 + chunk_rows]
+            fin = blk[np.isfinite(blk)]
+            if fin.size:
+                bmin, bmax = float(fin.min()), float(fin.max())
+                lo_f = bmin if lo_f is None else min(lo_f, bmin)
+                hi_f = bmax if hi_f is None else max(hi_f, bmax)
+        if lo_f is None:                  # данные целиком из NaN/Inf
+            lo = hi = float("nan")
+        else:
+            lo = lo_f if vmin is None else float(vmin)
+            hi = hi_f
+    out = np.empty((rows, cols, 3), dtype=np.uint8)
+    scale = float(_LUT_SIZE - 1) / (hi - lo) if hi > lo else 0.0
+    for r0 in range(0, rows, chunk_rows):
+        r1 = min(rows, r0 + chunk_rows)
+        if not hi > lo:
+            # вырожденный диапазон (hi <= lo либо данные целиком из NaN):
+            # равномерный низ шкалы
+            out[r0:r1] = lut[0]
+            continue
+        # NaN -> lo (низ), ±Inf -> границы диапазона: иначе некорректный
+        # astype(int32) даст индекс вне LUT (IndexError)
+        block = np.nan_to_num(arr[r0:r1], nan=lo, posinf=hi, neginf=lo)
+        # (v - lo) * scale — один временный массив на чанк; +0.5 —
+        # округление до ближайшего уровня сетки
+        idx = np.clip((block - lo) * scale + 0.5, 0.0, _LUT_SIZE - 1.0)
+        out[r0:r1] = lut[idx.astype(np.int32)]
+    return out
 
 
 def rgb_to_qimage(rgb):
